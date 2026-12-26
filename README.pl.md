@@ -6,7 +6,7 @@ Co nowego na stronie — na podstawie jej map witryny. Agent Skill dla Claude Co
 
 Zapamiętuje, jakie strony wymieniają mapy witryny, i pokazuje, co się zmieniło od ostatniego razu: nowe strony, usunięte strony, zmieniony `lastmod` oraz nowe strony pogrupowane według sekcji. Zrobiony z myślą o pytaniu „co nowego u konkurencji”: skrypt liczy i porównuje, a agent mówi, co sugerują nowe sekcje. Tylko wbudowane moduły Node, bez instalacji.
 
-Wersja **1.104**. Zainstaluj go (poniżej), a potem poproś: **„sprawdź, co nowego u konkurencji: example.com, example.org”**. Pierwsze uruchomienie zapisuje punkt odniesienia i mówi, że nie ma jeszcze czego porównać; każde kolejne pokazuje nowe strony i nowe sekcje. Migawki są zapisywane w `~/.sitemap-watch/<site>/`.
+Wersja **1.105**. Zainstaluj go (poniżej), a potem poproś: **„sprawdź, co nowego u konkurencji: example.com, example.org”**. Pierwsze uruchomienie zapisuje punkt odniesienia i mówi, że nie ma jeszcze czego porównać; każde kolejne pokazuje nowe strony i nowe sekcje. Migawki są zapisywane w `~/.sitemap-watch/<site>/`, skompresowane gzipem; migawki ze starszych wersji pozostają bez zmian i nadal można je porównywać.
 
 ![Pierwsze uruchomienie: punkt odniesienia dla mapy witryny getlooploop.com, 1852 adresy, nie ma jeszcze czego porównać](docs/sitemap-watch-baseline.png)
 
@@ -19,7 +19,7 @@ node skills/sitemap-watch/scripts/sitemap-watch.mjs diff example.com --from 2026
 node skills/sitemap-watch/scripts/sitemap-watch.mjs list example.com
 ```
 
-Skill czyta robots.txt i mapy witryny po jednym żądaniu, z własnym User-Agent, zatrzymuje się na 500 mapach i 200 000 adresów na migawkę i mówi, czego nie przeczytał, jeśli się zatrzymał. Samych stron nie otwiera.
+Skill czyta robots.txt i mapy witryny z własnym User-Agent, najwyżej cztery żądania naraz do jednego hosta (`--per-host 1` — po jednym). Witrynę, która podaje `Crawl-delay`, czyta po jednym żądaniu; gdy witryna odpowie 429 lub 503, robi przerwę i dalej też czyta po jednym. Zatrzymuje się na 500 mapach i 200 000 adresów na migawkę i mówi, czego nie przeczytał, jeśli się zatrzymał. Samych stron nie otwiera.
 
 ## Instalacja
 

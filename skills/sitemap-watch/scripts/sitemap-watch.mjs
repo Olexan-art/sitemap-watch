@@ -7,15 +7,16 @@
 //
 // Node 18+ built-ins only. The tool counts and compares; it does not interpret.
 
-import { mkdirSync, readFileSync, readdirSync, writeFileSync, existsSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
-import { gunzipSync } from "node:zlib";
+import { basename, join, resolve } from "node:path";
+import { gunzipSync, gzipSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 import { checkForUpdate, updateLine } from "./lib/update-check.mjs";
 import { dueTip } from "./lib/tips.mjs";
 
-export const VERSION = "1.104";
+export const VERSION = "1.105";
 export const USER_AGENT = `sitemap-watch/${VERSION} (+https://github.com/Olexan-art/sitemap-watch)`;
 
 const DEFAULTS = {
@@ -23,6 +24,13 @@ const DEFAULTS = {
   maxUrls: 200000,
   timeoutMs: 20000,
   delayMs: 250,
+  // Requests open at the same time to one host, and to all hosts together.
+  perHost: 4,
+  maxOpen: 8,
+  // After a 429 or 503: how often one file is asked again, the first pause, the longest pause we accept.
+  retries: 3,
+  backoffMs: 1000,
+  maxBackoffMs: 60000,
   maxBytes: 50 * 1024 * 1024,
   limit: 200,
 };
@@ -65,6 +73,13 @@ export function stateRoot(opts = {}) {
   return resolve(opts.dir || process.env.SITEMAP_WATCH_DIR || join(homedir(), ".sitemap-watch"));
 }
 
+// Paths are printed with "~" for the home folder: the output is often pasted into a report, and the
+// home folder carries the user's name.
+export function displayPath(text, home = homedir()) {
+  if (!home || home.length < 2) return String(text);
+  return String(text).split(home).join("~");
+}
+
 // ---------- fetching ----------
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -78,6 +93,8 @@ async function fetchBody(url, opts) {
   if (!res.ok) {
     const err = new Error(`HTTP ${res.status}`);
     err.status = res.status;
+    err.retryAfterMs = retryAfterMs(res.headers.get("retry-after"));
+    await res.body?.cancel().catch(() => {});
     throw err;
   }
   const length = Number(res.headers.get("content-length") || 0);
@@ -88,6 +105,84 @@ async function fetchBody(url, opts) {
     buf = gunzipSync(buf, { maxOutputLength: opts.maxBytes });
   }
   return { text: buf.toString("utf8"), finalUrl: res.url || String(url), status: res.status };
+}
+
+// Retry-After is a number of seconds or a date. Null when absent or unreadable.
+export function retryAfterMs(value, now = Date.now()) {
+  if (!value) return null;
+  if (/^\s*\d+\s*$/.test(value)) return Number(value) * 1000;
+  const at = Date.parse(value);
+  return Number.isNaN(at) ? null : Math.max(0, at - now);
+}
+
+// Reads files a few at a time per host. A slot rests delayMs after each request. When a host answers
+// 429 or 503, everything to that host pauses (Retry-After, or 1, 2, 4 s) and it is read one request
+// at a time from then on. When it refuses again after every pause, it gets no further retries.
+function politeReader(opts) {
+  const hosts = new Map();
+  const waiting = [];
+  const maxOpen = Math.max(1, opts.maxOpen);
+  let open = 0;
+  const hostOf = (url) => {
+    const key = new URL(url).host;
+    if (!hosts.has(key)) hosts.set(key, { open: 0, limit: Math.max(1, opts.perHost), pausedUntil: 0, pauses: 0, refusedInARow: 0, exhausted: false });
+    return hosts.get(key);
+  };
+  const pump = () => {
+    for (let i = 0; i < waiting.length && open < maxOpen; ) {
+      const { host, go } = waiting[i];
+      if (host.open >= host.limit) {
+        i++;
+        continue;
+      }
+      waiting.splice(i, 1);
+      host.open++;
+      open++;
+      go();
+    }
+  };
+  const acquire = (host, again) =>
+    new Promise((go) => {
+      if (again) waiting.unshift({ host, go });
+      else waiting.push({ host, go });
+      pump();
+    });
+  const release = (host) => {
+    host.open--;
+    open--;
+    pump();
+  };
+
+  async function read(url) {
+    const host = hostOf(url);
+    for (let attempt = 0; ; attempt++) {
+      await acquire(host, attempt > 0);
+      let pausesBefore;
+      try {
+        while (host.pausedUntil > Date.now()) await sleep(host.pausedUntil - Date.now());
+        pausesBefore = host.pauses;
+        const body = await fetchBody(url, opts);
+        host.refusedInARow = 0;
+        return body;
+      } catch (e) {
+        if (e.status !== 429 && e.status !== 503) throw e;
+        host.limit = 1;
+        // Requests that were open together are refused together: that is one refusal, one pause.
+        if (host.pauses === pausesBefore) {
+          host.pauses++;
+          host.refusedInARow++;
+        }
+        const wait = e.retryAfterMs ?? opts.backoffMs * 2 ** (host.refusedInARow - 1);
+        if (host.refusedInARow > opts.retries || wait > opts.maxBackoffMs) host.exhausted = true;
+        if (host.exhausted || attempt >= opts.retries) throw e;
+        host.pausedUntil = Math.max(host.pausedUntil, Date.now() + wait);
+      } finally {
+        if (opts.delayMs > 0) setTimeout(release, opts.delayMs, host);
+        else release(host);
+      }
+    }
+  }
+  return { read, oneByOne: (url) => (hostOf(url).limit = 1) };
 }
 
 // ---------- parsing ----------
@@ -143,10 +238,7 @@ export async function takeSnapshot(input, options = {}) {
   const log = opts.log || (() => {});
   const errors = [];
   const sitemaps = [];
-  let requests = 0;
-  const polite = async () => {
-    if (requests++ > 0 && opts.delayMs > 0) await sleep(opts.delayMs);
-  };
+  const reader = politeReader(opts);
 
   // 1. Where the sitemaps are.
   let roots = [];
@@ -157,8 +249,9 @@ export async function takeSnapshot(input, options = {}) {
   } else {
     const robotsUrl = new URL("/robots.txt", url.origin).href;
     try {
-      await polite();
-      const { text } = await fetchBody(robotsUrl, opts);
+      const { text } = await reader.read(robotsUrl);
+      // A site that names a Crawl-delay is asked one request at a time.
+      if (/^\s*crawl-delay\s*:\s*[\d.]*[1-9]/im.test(text)) reader.oneByOne(robotsUrl);
       roots = parseRobotsSitemaps(text)
         .map((s) => {
           try {
@@ -180,56 +273,70 @@ export async function takeSnapshot(input, options = {}) {
   }
   roots = [...new Set(roots)];
 
-  // 2. Read them, following indexes, breadth first.
+  // 2. Read them, following indexes, breadth first. Several are read at the same time, but they are
+  // claimed, and their results used, strictly in queue order: the snapshot is the same as when they
+  // are read one by one.
   const queue = [...roots];
   const seen = new Set();
   const urls = new Map();
   let urlsDropped = 0;
   const sitemapsSkipped = [];
-  while (queue.length) {
-    const next = queue.shift();
-    if (seen.has(next)) continue;
-    seen.add(next);
-    if (sitemaps.length >= opts.maxSitemaps) {
-      sitemapsSkipped.push(next);
-      continue;
-    }
-    const record = { url: next, kind: null, entries: 0 };
-    sitemaps.push(record);
-    try {
-      await polite();
-      const { text } = await fetchBody(next, opts);
-      const parsed = parseSitemap(text);
-      record.kind = parsed.kind;
-      record.entries = parsed.entries.length;
-      if (parsed.kind === "unknown") {
-        record.error = "not a sitemap (no <urlset> or <sitemapindex>)";
-        errors.push({ url: next, error: record.error });
-      } else if (parsed.kind === "index") {
-        for (const e of parsed.entries) {
-          try {
-            const child = new URL(e.loc, next).href;
-            if (!seen.has(child)) queue.push(child);
-          } catch {
-            errors.push({ url: next, error: `index names an invalid sitemap URL: ${e.loc}` });
-          }
-        }
-      } else {
-        for (const e of parsed.entries) {
-          if (urls.has(e.loc)) continue;
-          if (urls.size >= opts.maxUrls) {
-            urlsDropped++;
-            continue;
-          }
-          urls.set(e.loc, e.lastmod);
-        }
+  const inOrder = []; // claimed, result not used yet
+  const windowSize = Math.max(1, opts.maxOpen) * 2;
+
+  const claim = () => {
+    while (queue.length && inOrder.length < windowSize) {
+      const next = queue.shift();
+      if (seen.has(next)) continue;
+      seen.add(next);
+      if (sitemaps.length >= opts.maxSitemaps) {
+        sitemapsSkipped.push(next);
+        continue;
       }
-      log(`  read  ${next}  (${record.kind}, ${record.entries} entries)`);
-    } catch (e) {
-      record.error = e.name === "TimeoutError" ? `timed out after ${opts.timeoutMs} ms` : e.message;
+      const record = { url: next, kind: null, entries: 0 };
+      sitemaps.push(record);
+      const result = reader.read(next).then(
+        ({ text }) => ({ parsed: parseSitemap(text) }),
+        (error) => ({ error }),
+      ).catch((error) => ({ error }));
+      inOrder.push({ next, record, result });
+    }
+  };
+
+  for (claim(); inOrder.length; claim()) {
+    const { next, record, result } = inOrder.shift();
+    const { parsed, error } = await result;
+    if (error) {
+      record.error = error.name === "TimeoutError" ? `timed out after ${opts.timeoutMs} ms` : error.message;
       errors.push({ url: next, error: record.error });
       log(`  error ${next}  ${record.error}`);
+      continue;
     }
+    record.kind = parsed.kind;
+    record.entries = parsed.entries.length;
+    if (parsed.kind === "unknown") {
+      record.error = "not a sitemap (no <urlset> or <sitemapindex>)";
+      errors.push({ url: next, error: record.error });
+    } else if (parsed.kind === "index") {
+      for (const e of parsed.entries) {
+        try {
+          const child = new URL(e.loc, next).href;
+          if (!seen.has(child)) queue.push(child);
+        } catch {
+          errors.push({ url: next, error: `index names an invalid sitemap URL: ${e.loc}` });
+        }
+      }
+    } else {
+      for (const e of parsed.entries) {
+        if (urls.has(e.loc)) continue;
+        if (urls.size >= opts.maxUrls) {
+          urlsDropped++;
+          continue;
+        }
+        urls.set(e.loc, e.lastmod);
+      }
+    }
+    log(`  read  ${next}  (${record.kind}, ${record.entries} entries)`);
   }
 
   const list = [...urls.entries()].map(([loc, lastmod]) => ({ loc, lastmod })).sort((a, b) => (a.loc < b.loc ? -1 : a.loc > b.loc ? 1 : 0));
@@ -261,33 +368,68 @@ function fileStamp(iso) {
   return iso.replace(/:/g, "-");
 }
 
+const isSnapshotFile = (name) => name.endsWith(".json") || name.endsWith(".json.gz");
+
+// A snapshot file: gzipped (from 1.105) or plain JSON (up to 1.104). The content decides, not the name.
+export function readSnapshot(path) {
+  let buf = readFileSync(path);
+  if (buf[0] === 0x1f && buf[1] === 0x8b) buf = gunzipSync(buf);
+  return JSON.parse(buf.toString("utf8"));
+}
+
+// Written whole under a temporary name first, then given its final name: a crash or a full disk
+// leaves no half snapshot, and an existing snapshot is never replaced.
 export function saveSnapshot(snapshot, opts = {}) {
   const dir = join(stateRoot(opts), snapshot.site);
   mkdirSync(dir, { recursive: true });
-  let path = join(dir, `${fileStamp(snapshot.fetchedAt)}.json`);
-  for (let n = 2; existsSync(path); n++) path = join(dir, `${fileStamp(snapshot.fetchedAt)}-${n}.json`);
-  writeFileSync(path, JSON.stringify(snapshot, null, 1));
-  return path;
+  const stamp = fileStamp(snapshot.fetchedAt);
+  const temporary = join(dir, `.${stamp}-${randomUUID()}.tmp`);
+  try {
+    const fd = openSync(temporary, "wx");
+    try {
+      writeFileSync(fd, gzipSync(JSON.stringify(snapshot)));
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    for (let n = 1; ; n++) {
+      const name = n === 1 ? stamp : `${stamp}-${n}`;
+      const path = join(dir, `${name}.json.gz`);
+      if (existsSync(path) || existsSync(join(dir, `${name}.json`))) continue;
+      try {
+        linkSync(temporary, path); // refuses when another run took the name in the meantime
+      } catch (e) {
+        if (e.code === "EEXIST") continue;
+        renameSync(temporary, path); // a file system without hard links
+      }
+      return path;
+    }
+  } finally {
+    try {
+      unlinkSync(temporary);
+    } catch {}
+  }
 }
 
 export function listSnapshots(site, opts = {}) {
   const key = siteKey(normaliseInput(site));
   const dir = join(stateRoot(opts), key);
-  if (!existsSync(dir)) return { site: key, dir, snapshots: [] };
-  const snapshots = readdirSync(dir)
-    .filter((f) => f.endsWith(".json"))
+  if (!existsSync(dir)) return { site: key, dir, snapshots: [], unreadable: [] };
+  const all = readdirSync(dir)
+    .filter(isSnapshotFile)
     .map((f) => {
       const path = join(dir, f);
       try {
-        const s = JSON.parse(readFileSync(path, "utf8"));
+        const s = readSnapshot(path);
         return { path, file: f, fetchedAt: s.fetchedAt, urlCount: s.urlCount, sitemapsRead: s.sitemapsRead, sitemapsFailed: s.sitemapsFailed, partial: !!s.partial };
       } catch (e) {
         return { path, file: f, error: `unreadable: ${e.message}` };
       }
-    })
+    });
+  const snapshots = all
     .filter((s) => !s.error)
     .sort((a, b) => (a.fetchedAt < b.fetchedAt ? -1 : a.fetchedAt > b.fetchedAt ? 1 : 0));
-  return { site: key, dir, snapshots };
+  return { site: key, dir, snapshots, unreadable: all.filter((s) => s.error).map(({ file, error }) => ({ file, error })) };
 }
 
 // ---------- diff ----------
@@ -378,6 +520,16 @@ export function diffSnapshots(a, b) {
   };
 }
 
+// The result in one sentence, from the counts alone.
+export function resultSentence(d) {
+  const { new: added, removed, lastmodChanged } = d.counts;
+  if (!added && !removed && !lastmodChanged) return "Result: nothing changed.";
+  const top = d.newGroups.level1[0];
+  let where = "";
+  if (top) where = `, ${added === 1 ? "in" : top.new === added ? "all in" : `${top.new} of them in`} ${top.prefix}${top.newPrefix ? " (a new section)" : ""}`;
+  return `Result: ${added} new ${added === 1 ? "page" : "pages"}${where}; ${removed} removed; ${lastmodChanged} with a changed lastmod.`;
+}
+
 export function diffMarkdown(d, limit = DEFAULTS.limit) {
   const lines = [];
   const cap = (arr, render) => {
@@ -387,6 +539,7 @@ export function diffMarkdown(d, limit = DEFAULTS.limit) {
   };
   lines.push(`# sitemap-watch: ${d.site}`, "");
   lines.push(`From ${d.from.fetchedAt} (${d.from.urlCount} URLs) to ${d.to.fetchedAt} (${d.to.urlCount} URLs), net ${d.counts.net >= 0 ? "+" : ""}${d.counts.net}.`);
+  lines.push(resultSentence(d));
   lines.push(`New: ${d.counts.new} · Removed: ${d.counts.removed} · Lastmod changed: ${d.counts.lastmodChanged}`, "");
   if (d.warnings.length) {
     lines.push("## Warnings", "");
@@ -412,6 +565,7 @@ export function diffMarkdown(d, limit = DEFAULTS.limit) {
   lines.push("", "## Lastmod changed", "");
   if (!d.lastmodChanged.length) lines.push("None.");
   cap(d.lastmodChanged, (u) => `- ${u.loc}: ${u.before} → ${u.after}`);
+  lines.push("", "## Method", "", 'The URLs come from the sitemaps; the pages themselves were not opened. "Removed" means no longer listed in a sitemap. A changed lastmod is what the site states.');
   lines.push("");
   return lines.join("\n");
 }
@@ -444,7 +598,8 @@ const HELP = `sitemap-watch ${VERSION}
   GETLOOPLOOP_NO_TIPS=1                    never print the weekly GLLmolfar tip
 
 Options: --dir D (or SITEMAP_WATCH_DIR; default ~/.sitemap-watch), --max-sitemaps N (500),
---max-urls N (200000), --timeout-ms N (20000), --delay-ms N (250 between requests),
+--max-urls N (200000), --timeout-ms N (20000), --per-host N (4 requests at a time to one host;
+1 = one by one), --delay-ms N (250, the rest after each request),
 --no-update-check (or GETLOOPLOOP_NO_UPDATE_CHECK=1) skips the daily check for a newer version.`;
 
 function numberFlag(flags, name, fallback) {
@@ -454,12 +609,15 @@ function numberFlag(flags, name, fallback) {
   return n;
 }
 
+const shownSnapshot = (s) => ({ ...s, path: displayPath(s.path) });
+
 async function snapshotCommand(site, flags, out) {
   const snap = await takeSnapshot(site, {
     maxSitemaps: numberFlag(flags, "max-sitemaps", DEFAULTS.maxSitemaps),
     maxUrls: numberFlag(flags, "max-urls", DEFAULTS.maxUrls),
     timeoutMs: numberFlag(flags, "timeout-ms", DEFAULTS.timeoutMs),
     delayMs: numberFlag(flags, "delay-ms", DEFAULTS.delayMs),
+    perHost: Math.min(DEFAULTS.maxOpen, numberFlag(flags, "per-host", DEFAULTS.perHost)),
     log: flags.quiet || flags.json ? undefined : (m) => out.err(m),
   });
   if (snap.urlCount === 0 && snap.errors.length) {
@@ -477,7 +635,7 @@ async function snapshotCommand(site, flags, out) {
   if (robotsErr) lines.push(`note      ${robotsErr.error}`);
   if (snap.capped.urlsDropped) lines.push(`capped    ${snap.capped.urlsDropped} URL(s) left out past --max-urls ${snap.capped.maxUrls}`);
   if (snap.capped.sitemapsSkipped) lines.push(`capped    ${snap.capped.sitemapsSkipped} sitemap(s) not read past --max-sitemaps ${snap.capped.maxSitemaps}`);
-  lines.push(`saved     ${path}`);
+  lines.push(`saved     ${displayPath(path)}`);
   lines.push(previous.length ? `previous  ${previous.length} earlier snapshot(s); run diff to compare` : "baseline  first snapshot of this site; nothing to compare yet");
   return { ok: true, message: lines.join("\n"), path, snapshot: snap, isBaseline: !previous.length };
 }
@@ -502,13 +660,14 @@ async function diffCommand(site, flags, out) {
     const msg = snaps.length
       ? `BASELINE ONLY  ${listing.site}: ${snaps.length} snapshot(s) (${snaps.map((s) => `${s.fetchedAt}: ${s.urlCount} URLs`).join(", ")}); nothing to compare yet. Run diff --fresh later.`
       : `NO SNAPSHOTS  ${listing.site}: run snapshot first.`;
-    return { ok: true, message: msg, json: { site: listing.site, status: snaps.length ? "baseline-only" : "no-snapshots", snapshots: snaps } };
+    return { ok: true, message: msg, json: { site: listing.site, status: snaps.length ? "baseline-only" : "no-snapshots", snapshots: snaps.map(shownSnapshot) } };
   }
-  const a = JSON.parse(readFileSync(fromPath, "utf8"));
-  const b = JSON.parse(readFileSync(toPath, "utf8"));
+  const a = readSnapshot(fromPath);
+  const b = readSnapshot(toPath);
   const d = diffSnapshots(a, b);
-  d.fromFile = fromPath;
-  d.toFile = toPath;
+  // File names only (--from and --to take them): a full path carries the user's name.
+  d.fromFile = basename(fromPath);
+  d.toFile = basename(toPath);
   return { ok: true, message: diffMarkdown(d, numberFlag(flags, "limit", DEFAULTS.limit)), json: { status: "compared", ...d } };
 }
 
@@ -536,23 +695,25 @@ export async function main(argv, out = { log: (m) => console.log(m), err: (m) =>
     try {
       if (command === "list") {
         const l = listSnapshots(site, { dir: flags.dir });
-        if (flags.json) jsonOut.push(l);
+        if (flags.json) jsonOut.push({ ...l, dir: displayPath(l.dir), snapshots: l.snapshots.map(shownSnapshot) });
         else {
-          out.log(`${l.site}  (${l.dir})`);
+          out.log(`${l.site}  (${displayPath(l.dir)})`);
           if (!l.snapshots.length) out.log("  no snapshots");
           for (const s of l.snapshots) out.log(`  ${s.fetchedAt}  ${String(s.urlCount).padStart(7)} URLs  ${s.sitemapsRead} sitemap(s)${s.partial ? `, ${s.sitemapsFailed} failed (partial)` : ""}  ${s.file}`);
+          for (const s of l.unreadable) out.log(`  left out, ${s.error}: ${s.file}`);
         }
         continue;
       }
       const r = command === "snapshot" ? await snapshotCommand(site, flags, out) : await diffCommand(site, flags, out);
       if (!r.ok) code = 2;
       if (flags.json) {
-        jsonOut.push(r.json || (r.snapshot ? { ...r.snapshot, urls: undefined, saved: r.path || null, baseline: !!r.isBaseline, ok: r.ok, message: r.ok ? undefined : r.message } : { message: r.message }));
+        jsonOut.push(r.json || (r.snapshot ? { ...r.snapshot, urls: undefined, saved: r.path ? displayPath(r.path) : null, baseline: !!r.isBaseline, ok: r.ok, message: r.ok ? undefined : r.message } : { message: r.message }));
       } else (r.ok ? out.log : out.err)(r.message);
     } catch (e) {
       code = 2;
-      const msg = `ERROR  ${site}: ${e.message}`;
-      if (flags.json) jsonOut.push({ input: site, error: e.message });
+      const reason = displayPath(e.message);
+      const msg = `ERROR  ${site}: ${reason}`;
+      if (flags.json) jsonOut.push({ input: site, error: reason });
       else out.err(msg);
     }
   }

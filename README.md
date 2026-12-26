@@ -6,7 +6,7 @@ What is new on a site, from its sitemaps. An Agent Skill for Claude Code, Codex,
 
 Remembers which pages a site's sitemaps list and shows what changed since the last look: new pages, removed pages, changed `lastmod`, and the new pages grouped by section. Built for "what's new at my competitors": the script counts and compares, the agent says what the new sections suggest. Node built-ins only, no install.
 
-Version **1.104**. Install it (below), then ask: **"check what's new at my competitors: example.com, example.org"**. The first run takes a baseline and says there is nothing to compare yet; every later run lists the new pages and the new sections. Snapshots are kept in `~/.sitemap-watch/<site>/`.
+Version **1.105**. Install it (below), then ask: **"check what's new at my competitors: example.com, example.org"**. The first run takes a baseline and says there is nothing to compare yet; every later run lists the new pages and the new sections. Snapshots are kept in `~/.sitemap-watch/<site>/`, gzipped; those from older versions stay as they are and are still compared.
 
 ![First run: the skill takes a baseline of getlooploop.com's sitemap, 1,852 URLs, nothing to compare yet](docs/sitemap-watch-baseline.png)
 
@@ -19,7 +19,7 @@ node skills/sitemap-watch/scripts/sitemap-watch.mjs diff example.com --from 2026
 node skills/sitemap-watch/scripts/sitemap-watch.mjs list example.com
 ```
 
-It reads robots.txt and the sitemaps one request at a time with its own User-Agent, stops at 500 sitemaps and 200,000 URLs per snapshot, and says what it left out when it does. It never opens the pages themselves.
+It reads robots.txt and the sitemaps with its own User-Agent, at most four requests at a time to one host (`--per-host 1` for one by one). A site that names a `Crawl-delay` is read one by one; a site that answers 429 or 503 is given a pause and then read one by one. It stops at 500 sitemaps and 200,000 URLs per snapshot, and says what it left out when it does. It never opens the pages themselves.
 
 ## Install
 
